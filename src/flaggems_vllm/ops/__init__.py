@@ -13,6 +13,14 @@
 # limitations under the License.
 
 # isort: off
+from flaggems_vllm.ops.moe_unpermute import moe_unpermute
+from flaggems_vllm.ops.mamba_mixer2 import mamba_mixer2, mamba_mixer2_forward
+from flaggems_vllm.ops.moe_permute import (
+    MoEPermuteScratch,
+    get_moe_permute_scratch,
+    moe_permute,
+)
+from flaggems_vllm.ops.quantize_and_insert_k_cache import quantize_and_insert_k_cache
 from flaggems_vllm.ops.batch_shard import gather_sampler_output
 from flaggems_vllm.ops.speculator import pad_trailing_draft_slots
 from flaggems_vllm.ops.act_quant import act_quant_triton
@@ -40,6 +48,9 @@ from flaggems_vllm.ops.fused_kimi_k3_mla_decode_q_concat_ds_mla_insert import (
 )
 from flaggems_vllm.ops.fused_kimi_k3_mla_decode_q_concat_kv_cache_insert import (
     fused_kimi_k3_mla_decode_q_concat_kv_cache_insert,
+)
+from flaggems_vllm.ops.fused_kimi_k3_mla_key_concat_ds_mla_insert import (
+    fused_kimi_k3_mla_key_concat_ds_mla_insert,
 )
 from flaggems_vllm.ops.fused_kimi_k3_mla_key_concat_kv_cache_insert import (
     fused_kimi_k3_mla_key_concat_kv_cache_insert,
@@ -149,6 +160,7 @@ from flaggems_vllm.ops.gemma_rms_norm import gemma_rms_norm
 from flaggems_vllm.ops.input_batch import get_num_sampled_and_rejected
 from flaggems_vllm.ops.grouped_topk import grouped_topk
 from flaggems_vllm.ops.indexer_k_quant_and_cache import indexer_k_quant_and_cache
+from flaggems_vllm.ops.insert_context_kv import insert_context_kv
 from flaggems_vllm.ops.instance_norm import instance_norm
 from flaggems_vllm.ops.logprob import compute_topk_scores
 from flaggems_vllm.ops.lora_expand import lora_expand
@@ -401,6 +413,7 @@ __all__ = [
     "fused_inv_rope_fp8_quant",
     "fused_kimi_k3_mla_decode_q_concat_ds_mla_insert",
     "fused_kimi_k3_mla_decode_q_concat_kv_cache_insert",
+    "fused_kimi_k3_mla_key_concat_ds_mla_insert",
     "fused_kimi_k3_mla_key_concat_kv_cache_insert",
     "fused_kimi_k3_mla_kv_concat",
     "fused_kv_compress_norm_rope_insert_sparse_attn_cutedsl",
@@ -425,6 +438,7 @@ __all__ = [
     "gelu_and_mul",
     "gemma_rms_norm",
     "GemmReduceScatterConfig",
+    "get_moe_permute_scratch",
     "get_num_sampled_and_rejected",
     "grouped_gemma_rmsnorm",
     "grouped_topk",
@@ -439,6 +453,7 @@ __all__ = [
     "ihc_pre",
     "indexer_k_quant_and_cache",
     "inplace_fused_experts",
+    "insert_context_kv",
     "instance_norm",
     "invoke_fused_moe_triton_kernel",
     "kpool_compress_and_write_cache",
@@ -447,6 +462,8 @@ __all__ = [
     "lora_expand",
     "lora_shrink",
     "mamba_mixer",
+    "mamba_mixer2",
+    "mamba_mixer2_forward",
     "marlin_gemm",
     "matmul_persistent",
     "mhc_bwd",
@@ -464,7 +481,10 @@ __all__ = [
     "moe_align_block_size",
     "moe_align_block_size_no_tle",
     "moe_align_block_size_triton",
+    "moe_permute",
     "moe_sum",
+    "moe_unpermute",
+    "MoEPermuteScratch",
     "mrope",
     "mul",
     "mul_",
@@ -497,6 +517,7 @@ __all__ = [
     "qsa_sparse_paged_attention",
     "qsa_store_cache_rows",
     "qsa_store_kv_cache_rows",
+    "quantize_and_insert_k_cache",
     "qwen4_compress_norm_mrope_store_groups",
     "qwen4_grouped_gemma_rmsnorm",
     "qwen4_hc_combine_norm",
