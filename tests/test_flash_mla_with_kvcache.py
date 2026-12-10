@@ -370,14 +370,14 @@ def test_sparse_decode_model1(
     gems_assert_close(triton_lse, cuda_lse, torch.float32, atol=0.003)
 
 
-def test_dense_decode_seq_q1():
+@pytest.mark.parametrize("seqlen", [256, 513, 4096])
+def test_dense_decode_seq_q1(seqlen):
     """Dense decode is covered only for seq_q=1 in the Triton implementation."""
     print("\n=== test_dense_decode_seq_q1 ===")
     batch, seq_q, h_q, d_qk = 4, 1, 128, 576
     h_k = 1
     head_dim_v = 512
     page_block_size = 64
-    seqlen = 256
 
     torch.manual_seed(45)
     q = torch.randn(batch, seq_q, h_q, d_qk, dtype=torch.bfloat16, device=DEVICE)

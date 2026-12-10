@@ -46,6 +46,10 @@ from flaggems_vllm.ops.flash_mla_with_kvcache import (
     flash_mla_with_kvcache as flash_mla_with_kvcache_generic,
 )
 from flaggems_vllm.ops.flash_mla_with_kvcache import prepare_call, validate_sparse_args
+from flaggems_vllm.runtime.backend._hygon.ops.flash_mla_staged import (
+    attention_sink_factor,
+    decode_staged,
+)
 
 HEADS = tl.constexpr(64)
 HEAD_DIM = tl.constexpr(512)
@@ -54,6 +58,8 @@ TOKEN_BYTES = tl.constexpr(576)
 SCALE_BYTES = tl.constexpr(8)
 LN2 = tl.constexpr(0.6931471805599453)
 LOG2E = 1.4426950408889634
+MAX_STAGED_TOKENS = 8192
+MAX_STAGED_WORKSPACE_BYTES = 2 * 1024**3
 
 # Compute units on the card, and the two partition counts model1_partition_count
 # chooses between (a sweep over 80..160 puts them here).
@@ -252,15 +258,6 @@ def dequantize_model1_tile(raw, rope, scales, BLOCK_N: tl.constexpr):
         tl.broadcast_to(rope[:, None, :], (BLOCK_N, 8, 64)), (BLOCK_N, HEAD_DIM)
     )
     return tl.where(d[None, :] < NOPE_DIM, value, rope)
-
-
-@triton.jit
-def attention_sink_factor(sink, h, lse):
-    """exp(lse) / (exp(lse) + exp(sink)), including sink = +-inf and lse = +inf."""
-    sink_value = tl.load(sink + h)
-    return tl.where(
-        sink_value == float("inf"), 0.0, 1.0 / (1.0 + tl.exp(sink_value - lse))
-    )
 
 
 @triton.jit
@@ -684,8 +681,57 @@ def flash_mla_with_kvcache(
     out: Optional[torch.Tensor] = None,
     scale_fmt: Optional[str] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
-    """Use direct short or balanced long MODEL1 decode on Hygon."""
-    if indices is None or q.ndim != 4 or q.shape[-1] != 512:
+    """Use Hygon MODEL1 decode or staged V32/dense attention."""
+    can_stage = (
+        q.ndim == 4
+        and q.shape[0] > 0
+        and q.shape[1] == 1
+        and q.shape[2] in (64, 128)
+        and q.shape[3] == 576
+        and q.dtype == torch.bfloat16
+        and q.is_contiguous()
+        and head_dim_v == 512
+        and k_cache.ndim == 4
+        and k_cache.shape[2] == 1
+        and k_cache.shape[1] > 0
+        and (out is None or out.is_contiguous())
+    )
+    if indices is None:
+        can_stage = (
+            can_stage
+            and not is_fp8_kvcache
+            and k_cache.dtype == torch.bfloat16
+            and k_cache.shape[-1] == 576
+            and k_cache.is_contiguous()
+            and block_table is not None
+            and block_table.stride(-1) == 1
+            and cache_seqlens is not None
+            and cache_seqlens.is_contiguous()
+            and attn_sink is None
+            and extra_k_cache is None
+            and extra_indices_in_kvcache is None
+            and topk_length is None
+            and extra_topk_length is None
+        )
+        tokens = block_table.shape[1] * k_cache.shape[1] if can_stage else 0
+    else:
+        tokens = indices.shape[-1]
+        # Short sparse requests do not amortize staging and BMM launches.
+        can_stage = can_stage and tokens > 128
+    if can_stage:
+        # Staging trades bounded temporary storage for lower register pressure.
+        bytes_per_token = 6 * q.shape[2] + 1024
+        if indices is not None and q.shape[2] == 128:
+            bytes_per_token += 1152
+        else:
+            pass
+        can_stage = (
+            0 < tokens <= MAX_STAGED_TOKENS
+            and q.shape[0] * tokens * bytes_per_token <= MAX_STAGED_WORKSPACE_BYTES
+        )
+    else:
+        pass
+    if not can_stage and (indices is None or q.ndim != 4 or q.shape[-1] != 512):
         return flash_mla_with_kvcache_generic(
             q,
             k_cache,
@@ -720,6 +766,20 @@ def flash_mla_with_kvcache(
         extra_indices_in_kvcache,
         out,
     )
+    if can_stage and indices is None:
+        decode_staged(
+            q,
+            k_cache,
+            block_table,
+            cache_seqlens,
+            indices,
+            attn_sink,
+            out,
+            lse,
+            softmax_scale,
+            tokens,
+        )
+        return out, lse
     validate_sparse_args(
         q,
         k_cache,
@@ -734,6 +794,20 @@ def flash_mla_with_kvcache(
         causal,
         is_fp8_kvcache,
     )
+    if can_stage:
+        decode_staged(
+            q,
+            k_cache,
+            block_table,
+            cache_seqlens,
+            indices,
+            attn_sink,
+            out,
+            lse,
+            softmax_scale,
+            tokens,
+        )
+        return out, lse
     batch, seq, heads, head_dim_k = q.shape
     page = k_cache.shape[1]
     is_packed = (

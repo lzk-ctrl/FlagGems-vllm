@@ -99,6 +99,9 @@ THEAD_MEGAPREATTENTION_SOURCES = (
 # a small explicit map here to avoid missing those tests.
 EXPLICIT_SOURCE_TO_TESTS = {
     "tests/flash_mla_reference.py": ["tests/test_flash_mla_with_kvcache.py"],
+    "src/flaggems_vllm/runtime/backend/_hygon/ops/flash_mla_staged.py": [
+        "tests/test_flash_mla_with_kvcache.py"
+    ],
     "src/flaggems_vllm/runtime/backend/_mthreads/ops/_dsv41_o_proj_prefill.py": [
         "tests/test_dsv41_o_proj.py",
     ],
@@ -355,6 +358,9 @@ EXPLICIT_SOURCE_TO_TESTS = {
 # Same for benchmarks: keep explicit entries only for non-standard names that cannot be inferred from the source stem.
 EXPLICIT_SOURCE_TO_BENCHMARKS = {
     "tests/flash_mla_reference.py": ["benchmark/test_flash_mla_with_kvcache.py"],
+    "src/flaggems_vllm/runtime/backend/_hygon/ops/flash_mla_staged.py": [
+        "benchmark/test_flash_mla_with_kvcache.py"
+    ],
     "src/flaggems_vllm/runtime/backend/_mthreads/ops/_dsv41_o_proj_prefill.py": [
         "benchmark/test_dsv41_o_proj.py",
     ],
