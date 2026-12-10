@@ -21,24 +21,13 @@ import pytest
 import torch
 
 import flaggems_vllm
-
-from . import base
-
-try:
-    from vllm.plugins import load_general_plugins
-
-    # Bind the platform's native provider before importing the vLLM wrapper.
-    load_general_plugins()
-    from vllm.v1.attention.ops.flashmla import flash_mla_with_kvcache as cuda_flash_mla
-    from vllm.v1.attention.ops.flashmla import get_mla_metadata as cuda_get_mla_metadata
-
-    HAS_CUDA_FLASHMLA = True
-except ImportError:
-    HAS_CUDA_FLASHMLA = False
-
 from flaggems_vllm.ops.flash_mla_with_kvcache import (
     get_mla_metadata as triton_get_mla_metadata,
 )
+from tests.flash_mla_reference import HAS_FLASHMLA as HAS_CUDA_FLASHMLA
+from tests.flash_mla_reference import run_flash_mla_reference
+
+from . import base
 
 # Match the functional tests and the public backend dispatch.
 triton_flash_mla = flaggems_vllm.flash_mla_with_kvcache
@@ -170,13 +159,6 @@ def generate_model1_fp8_kv_cache(
     return kv_cache
 
 
-def _cuda_wrapper(q, k_cache, block_table, cache_seqlens, head_dim_v, **kwargs):
-    meta, _ = cuda_get_mla_metadata()
-    return cuda_flash_mla(
-        q, k_cache, block_table, cache_seqlens, head_dim_v, meta, **kwargs
-    )
-
-
 def _triton_wrapper(q, k_cache, block_table, cache_seqlens, head_dim_v, **kwargs):
     meta, _ = triton_get_mla_metadata()
     return triton_flash_mla(
@@ -188,7 +170,7 @@ class FlashMLAWithKVCacheBenchmark(base.Benchmark):
     def __init__(self):
         super().__init__(
             "flash_mla_with_kvcache",
-            _cuda_wrapper,
+            run_flash_mla_reference,
             [torch.bfloat16],
         )
         self.set_gems(_triton_wrapper)

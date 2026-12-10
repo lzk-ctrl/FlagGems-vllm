@@ -14,7 +14,7 @@
 
 """
 Tests for flash_mla_with_kvcache Triton implementation.
-Uses the CUDA FlashMLA implementation from vLLM as ground truth.
+Uses the platform's native vLLM FlashMLA provider as ground truth.
 """
 
 import math
@@ -22,27 +22,17 @@ import math
 import pytest
 import torch
 
-from . import conftest as cfg
-
-# CUDA reference
-try:
-    from vllm.plugins import load_general_plugins
-
-    # Bind the platform's native provider before importing the vLLM wrapper.
-    load_general_plugins()
-    from vllm.v1.attention.ops.flashmla import flash_mla_with_kvcache as cuda_flash_mla
-    from vllm.v1.attention.ops.flashmla import get_mla_metadata as cuda_get_mla_metadata
-
-    VLLM_AVAILABLE = True
-except ImportError:
-    VLLM_AVAILABLE = False
-
 # Triton implementation under test
 import flaggems_vllm
 from flaggems_vllm.ops.flash_mla_with_kvcache import FlashMLASchedMeta
 from flaggems_vllm.ops.flash_mla_with_kvcache import (
     get_mla_metadata as triton_get_mla_metadata,
 )
+
+from . import conftest as cfg
+from .accuracy_utils import gems_assert_close
+from .flash_mla_reference import HAS_FLASHMLA as VLLM_AVAILABLE
+from .flash_mla_reference import SUPPORTS_OUT, run_flash_mla_reference
 
 # The operator as registered, so a backend that replaces it is what is tested.
 triton_flash_mla = flaggems_vllm.flash_mla_with_kvcache
@@ -156,27 +146,6 @@ def generate_model1_fp8_kv_cache(
     return kv_cache
 
 
-def check_close(triton_out, cuda_out, name, cos_threshold=0.99):
-    diff = (triton_out.float() - cuda_out.float()).abs()
-    max_diff = diff.max().item()
-    mean_diff = diff.mean().item()
-    cos_sim = torch.nn.functional.cosine_similarity(
-        triton_out.float().flatten(), cuda_out.float().flatten(), dim=0
-    ).item()
-    print(
-        f"  {name}: max_diff={max_diff:.6f}, "
-        f"mean_diff={mean_diff:.6f}, cos_sim={cos_sim:.8f}"
-    )
-    assert cos_sim > cos_threshold, f"{name} cosine similarity too low: {cos_sim}"
-
-
-def _run_cuda(q, k_cache, block_table, cache_seqlens, head_dim_v, **kwargs):
-    cuda_meta, _ = cuda_get_mla_metadata()
-    return cuda_flash_mla(
-        q, k_cache, block_table, cache_seqlens, head_dim_v, cuda_meta, **kwargs
-    )
-
-
 def _run_triton(q, k_cache, block_table, cache_seqlens, head_dim_v, **kwargs):
     triton_meta, _ = triton_get_mla_metadata()
     return triton_flash_mla(
@@ -245,6 +214,12 @@ MODEL1_SHAPES = [
     (8, 64, 128, 8192, 2),
     (64, 64, 128, 8192, 2),
 ]
+MODEL1_SHAPES = [(*shape, 64) for shape in MODEL1_SHAPES]
+if flaggems_vllm.vendor_name == "hygon":
+    # The Hygon real-shape export also uses 256-token MODEL1 pages.
+    MODEL1_SHAPES += [(batch, 64, 128, 0, 0, 256) for batch in (8, 16, 24, 32)]
+else:
+    pass
 if cfg.QUICK_MODE:
     V32_SHAPES = V32_SHAPES[::5]
     MODEL1_SHAPES = MODEL1_SHAPES[::5]
@@ -279,7 +254,7 @@ def test_sparse_decode_v32_fp8(batch, h_q, topk, page_block_size, num_pages, sca
         batch, seq_q, h_q, head_dim_v, dtype=torch.bfloat16, device=DEVICE
     )
     triton_out_buf = torch.empty_like(cuda_out_buf)
-    cuda_out, cuda_lse = _run_cuda(
+    cuda_out, cuda_lse = run_flash_mla_reference(
         q,
         kv_cache,
         None,
@@ -303,22 +278,26 @@ def test_sparse_decode_v32_fp8(batch, h_q, topk, page_block_size, num_pages, sca
         scale_fmt=scale_fmt,
     )
 
-    assert cuda_out.data_ptr() == cuda_out_buf.data_ptr()
+    if SUPPORTS_OUT:
+        assert cuda_out.data_ptr() == cuda_out_buf.data_ptr()
+    else:
+        pass
     assert triton_out.data_ptr() == triton_out_buf.data_ptr()
-    check_close(triton_out, cuda_out, "out")
-    check_close(triton_lse, cuda_lse, "lse")
+    gems_assert_close(triton_out, cuda_out, torch.bfloat16, atol=0.003)
+    gems_assert_close(triton_lse, cuda_lse, torch.float32, atol=0.003)
 
 
 @pytest.mark.flash_mla_with_kvcache
 @pytest.mark.parametrize(
-    "batch,h_q,topk,extra_topk,extra_page_block_size", MODEL1_SHAPES
+    "batch,h_q,topk,extra_topk,extra_page_block_size,page_block_size", MODEL1_SHAPES
 )
-def test_sparse_decode_model1(batch, h_q, topk, extra_topk, extra_page_block_size):
+def test_sparse_decode_model1(
+    batch, h_q, topk, extra_topk, extra_page_block_size, page_block_size
+):
     """MODEL1: 584-byte cache, dynamic topk_length, attn_sink, out, extra cache."""
     print("\n=== test_sparse_decode_model1 ===")
     seq_q, d_qk = 1, 512
     head_dim_v = 512
-    page_block_size = 64
     num_pages = math.ceil(topk / page_block_size) + 4
 
     torch.manual_seed(43 + batch + extra_topk)
@@ -355,7 +334,7 @@ def test_sparse_decode_model1(batch, h_q, topk, extra_topk, extra_page_block_siz
         batch, seq_q, h_q, head_dim_v, dtype=torch.bfloat16, device=DEVICE
     )
     triton_out_buf = torch.empty_like(cuda_out_buf)
-    cuda_out, cuda_lse = _run_cuda(
+    cuda_out, cuda_lse = run_flash_mla_reference(
         q,
         kv_cache,
         None,
@@ -382,20 +361,23 @@ def test_sparse_decode_model1(batch, h_q, topk, extra_topk, extra_page_block_siz
         **extra,
     )
 
-    assert cuda_out.data_ptr() == cuda_out_buf.data_ptr()
+    if SUPPORTS_OUT:
+        assert cuda_out.data_ptr() == cuda_out_buf.data_ptr()
+    else:
+        pass
     assert triton_out.data_ptr() == triton_out_buf.data_ptr()
-    check_close(triton_out, cuda_out, "out", cos_threshold=0.98)
-    check_close(triton_lse, cuda_lse, "lse", cos_threshold=0.98)
+    gems_assert_close(triton_out, cuda_out, torch.bfloat16, atol=0.003)
+    gems_assert_close(triton_lse, cuda_lse, torch.float32, atol=0.003)
 
 
-def test_dense_decode_seq_q1():
+@pytest.mark.parametrize("seqlen", [256, 513, 4096])
+def test_dense_decode_seq_q1(seqlen):
     """Dense decode is covered only for seq_q=1 in the Triton implementation."""
     print("\n=== test_dense_decode_seq_q1 ===")
     batch, seq_q, h_q, d_qk = 4, 1, 128, 576
     h_k = 1
     head_dim_v = 512
     page_block_size = 64
-    seqlen = 256
 
     torch.manual_seed(45)
     q = torch.randn(batch, seq_q, h_q, d_qk, dtype=torch.bfloat16, device=DEVICE)
@@ -414,15 +396,15 @@ def test_dense_decode_seq_q1():
     cache_seqlens[0] = seqlen // 2
     cache_seqlens[-1] = seqlen + page_block_size
 
-    cuda_out, cuda_lse = _run_cuda(
+    cuda_out, cuda_lse = run_flash_mla_reference(
         q, kv_cache, block_table, cache_seqlens, head_dim_v, causal=True
     )
     triton_out, triton_lse = _run_triton(
         q, kv_cache, block_table, cache_seqlens, head_dim_v, causal=True
     )
 
-    check_close(triton_out, cuda_out, "out")
-    check_close(triton_lse, cuda_lse, "lse")
+    gems_assert_close(triton_out, cuda_out, torch.bfloat16, atol=0.003)
+    gems_assert_close(triton_lse, cuda_lse, torch.float32, atol=0.003)
 
 
 def test_error_v32_rejects_topk_length():

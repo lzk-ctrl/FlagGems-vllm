@@ -15,7 +15,7 @@
 """
 Triton implementation of flash_mla_with_kvcache for MLA attention.
 Supports both sparse (FP8 KV cache + topk indices) and dense (paged attention) modes.
-Only supports sm90 (Hopper) architecture.
+TLE fast paths require backend support for warp-specialized GPU primitives.
 """
 
 import dataclasses
@@ -26,16 +26,28 @@ import torch
 import triton
 import triton.language as tl
 
-from flaggems_vllm.utils.triton_version_utils import has_triton_tle
+from flaggems_vllm.utils.triton_version_utils import (
+    has_triton_tle,
+    has_triton_tle_attrs,
+)
 
 if has_triton_tle(3, 6, 0):
     try:
         import triton.experimental.tle.language as tle
-
-        HAS_TLE = hasattr(tle.gpu, "alloc_barriers")
     except ImportError:
         tle = None
         HAS_TLE = False
+    else:
+        try:
+            from triton.experimental.tle import is_tle_supported
+        except ImportError:
+            # Older pinned FlagTree builds expose TLE without the capability API.
+            HAS_TLE = has_triton_tle_attrs(("gpu.alloc_barriers",), 3, 6, 0)
+        else:
+            # An exported TLE function may still be unsupported by this backend.
+            HAS_TLE = is_tle_supported(
+                ("gpu.alloc_barriers", "gpu.wgmma", "gpu.warp_specialize", "pipe")
+            )
 else:
     tle = None
     HAS_TLE = False
@@ -118,6 +130,9 @@ def get_mla_metadata(*args, **kwargs) -> Tuple[FlashMLASchedMeta, None]:
 
 @triton.autotune(
     configs=[
+        triton.Config({"BK": 32, "BH": 16}, num_warps=4, num_stages=1),
+        triton.Config({"BK": 32, "BH": 32}, num_warps=4, num_stages=1),
+        triton.Config({"BK": 32, "BH": 64}, num_warps=8, num_stages=1),
         triton.Config({"BK": 64, "BH": 64}, num_warps=8, num_stages=2),
         triton.Config({"BK": 64, "BH": 64}, num_warps=8, num_stages=4),
     ],
@@ -707,6 +722,8 @@ def _sparse_decode_model1_kernel(
 
 @triton.autotune(
     configs=[
+        triton.Config({"BLOCK_H": 16, "BLOCK_N": 32}, num_warps=4, num_stages=1),
+        triton.Config({"BLOCK_H": 32, "BLOCK_N": 32}, num_warps=4, num_stages=1),
         triton.Config({"BLOCK_H": 64, "BLOCK_N": 64}, num_warps=8, num_stages=2),
         triton.Config({"BLOCK_H": 64, "BLOCK_N": 64}, num_warps=8, num_stages=3),
     ],
@@ -1324,21 +1341,15 @@ def _sparse_decode_dispatch(
         kv_bytes = kv.reshape(-1, 656).contiguous()  # [num_tokens, 656] uint8
 
         # NoPE FP8 part: first 512 bytes as float8_e4m3fn
-        kv_nope = (
-            kv_bytes[:, :512].contiguous().view(torch.float8_e4m3fn)
-        )  # [num_tokens, 512]
+        kv_nope = kv_bytes[:, :512].view(torch.float8_e4m3fn)  # [num_tokens, 512]
         stride_kvn = kv_nope.stride(0)
 
         # Scales: bytes [512:528] as 4 float32 values
-        kv_scales = (
-            kv_bytes[:, 512:528].contiguous().view(torch.float32)
-        )  # [num_tokens, 4]
+        kv_scales = kv_bytes[:, 512:528].view(torch.float32)  # [num_tokens, 4]
         stride_scales_n = kv_scales.stride(0)
 
         # RoPE BF16 part: bytes [528:656] as 64 bfloat16 values
-        kv_rope = (
-            kv_bytes[:, 528:656].contiguous().view(torch.bfloat16)
-        )  # [num_tokens, 64]
+        kv_rope = kv_bytes[:, 528:656].view(torch.bfloat16)  # [num_tokens, 64]
         stride_rope_n = kv_rope.stride(0)
     else:
         # BF16 mode: kv has shape [num_blocks, page_block_size, 1, head_dim_k]
@@ -1361,6 +1372,7 @@ def _sparse_decode_dispatch(
     #     )
     #     return
 
+    grid = lambda meta: (batch_size * seq_q * triton.cdiv(num_heads_q, meta["BH"]),)
     _sparse_decode_kernel[grid](
         q,
         kv_nope,
@@ -1419,9 +1431,6 @@ def _dense_decode_dispatch(
     causal,
 ):
     """Launch dense decode kernel."""
-    BLOCK_H = 64
-    num_head_blocks = (num_heads_q + BLOCK_H - 1) // BLOCK_H
-
     # KV cache: [num_blocks, page_block_size, num_heads_k, head_dim_k]
     # Flatten to [num_tokens_total, head_dim_k] for paged access
     kv_flat = kv_cache.view(-1, head_dim_k).contiguous()
@@ -1447,7 +1456,10 @@ def _dense_decode_dispatch(
         )
         return
 
-    grid = (num_head_blocks, batch_size * seq_q)
+    grid = lambda meta: (
+        triton.cdiv(num_heads_q, meta["BLOCK_H"]),
+        batch_size * seq_q,
+    )
 
     _dense_decode_kernel[grid](
         q,
