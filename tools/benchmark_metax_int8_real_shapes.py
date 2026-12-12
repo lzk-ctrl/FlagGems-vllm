@@ -50,10 +50,11 @@ def read_captured_shape(entry):
     return d, qlens, klens, pages
 
 
-def build(entry, index, torch):
+def build(entry, index, torch, *, device="cuda", quant_dtype=None):
     d, qlens, klens, pages = read_captured_shape(entry)
     torch.manual_seed(20261015 + index)
-    dev = "cuda"
+    dev = device
+    quant_dtype = torch.int8 if quant_dtype is None else quant_dtype
     batch, heads, kvheads = len(qlens), d["q_dim1"], d["k_dim2"]
     page, dim, pool = d["k_dim1"], d["q_dim2"], d["k_dim0"]
     assert tuple(d[f"k_dim{i}"] for i in range(4)) == tuple(
@@ -61,14 +62,14 @@ def build(entry, index, torch):
     )
     q = torch.randint(
         -127, 128, (d["q_dim0"], heads, dim), device=dev, dtype=torch.int8
-    )
+    ).to(quant_dtype)
     # Head-wise scales broadcast across logical blocks; block-varying scales
     # are independently covered by the repository correctness tests.
     qs = torch.rand(heads, device=dev) * 0.015 + 0.002
     ks = torch.rand(kvheads, device=dev) * 0.015 + 0.002
     vs = torch.rand(kvheads, device=dev) * 0.015 + 0.002
     shape = (pool, page, kvheads, dim)
-    k, v = [torch.empty(shape, device=dev, dtype=torch.int8) for _ in range(2)]
+    k, v = [torch.empty(shape, device=dev, dtype=quant_dtype) for _ in range(2)]
     kb, vb = [torch.empty(shape, device=dev, dtype=torch.bfloat16) for _ in range(2)]
     physical = torch.randperm(pool, device=dev)[: sum(pages)]
     table = torch.zeros(
@@ -89,8 +90,9 @@ def build(entry, index, torch):
                 (ids.numel(), page, kvheads, dim),
                 device=dev,
                 dtype=torch.int8,
-            )
-            target[ids] = data
+            ).to(quant_dtype)
+            # Byte indexing also works on runtimes without FP8 index_put.
+            target.view(torch.int8)[ids] = data.view(torch.int8)
             bf16[ids] = (data.float() * scales[:, None]).to(torch.bfloat16)
     qb = (q.float() * qs[:, None]).to(torch.bfloat16)
     cuq = torch.tensor([0, *accumulate(qlens)], device=dev, dtype=torch.int32)

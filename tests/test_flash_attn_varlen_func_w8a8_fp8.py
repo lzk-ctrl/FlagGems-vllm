@@ -631,11 +631,11 @@ def test_flash_attn_varlen_func_w8a8_fp8_uniform_lse(
     reason="FP8 is not available",
 )
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
-def test_flash_attn_varlen_func_w8a8_fp8_uniform_splitkv(monkeypatch, dtype):
-    """Uniform packed batches reuse the dense mha_fwd, whose split-KV combine
-    writes into the BSHD view of `out`. Only the device SM count is overridden
-    so that the split choice is deterministic. D64 is the only head size that
-    takes this path (D128 uses split-D instead).
+def test_flash_attn_varlen_func_w8a8_fp8_uniform_dispatch(monkeypatch, dtype):
+    """NVIDIA uses dense split-KV for uniform D64 inputs; MUSA keeps varlen.
+
+    Verify each backend's dispatch and output, including the BSHD output view
+    used by dense split-KV. Override the SM count to make split-KV deterministic.
     """
     utils.init_seed(1234567890)
     batch, num_heads, seq_len, head_size = 1, 4, 1024, 64
@@ -678,13 +678,30 @@ def test_flash_attn_varlen_func_w8a8_fp8_uniform_splitkv(monkeypatch, dtype):
 
     monkeypatch.setattr(module, "flash_fwd_splitkv_combine_kernel", ObserveCombine())
 
+    observed_varlen = []
+    if vendor_name == "mthreads":
+        backend = importlib.import_module(
+            "flaggems_vllm.runtime.backend._mthreads.ops.flash_attn_varlen_func_w8a8_fp8"
+        )
+        original_varlen = backend.mha_varlan_fwd
+
+        def observe_varlen(*args, **kwargs):
+            observed_varlen.append(True)
+            return original_varlen(*args, **kwargs)
+
+        monkeypatch.setattr(backend, "mha_varlan_fwd", observe_varlen)
+
     lengths = [seq_len] * batch
     q, k, v = _make_packed_inputs(lengths, lengths, num_heads, head_size, dtype)
     scale = 1.0 / math.sqrt(head_size)
     result, (ref_q, ref_k, ref_v), cu_q, cu_k = _run_w8a8_varlen(
         q, k, v, lengths, lengths, scale, False
     )
-    assert observed_splits and all(n > 1 for n in observed_splits)
+    if vendor_name == "mthreads":
+        assert observed_varlen
+        assert not observed_splits
+    else:
+        assert observed_splits and all(n > 1 for n in observed_splits)
 
     expected = _fa2_varlen_reference(ref_q, ref_k, ref_v, cu_q, cu_k, scale, False)
     _assert_w8a8_attention_close(result, expected)
@@ -1345,3 +1362,157 @@ def test_flash_attn_varlen_func_w8a8_fp8_scale_layout_and_mutation(scale_layout)
         assert actual is out
         assert [value.data_ptr() for value in tensors] == pointers
         _assert_w8a8_attention_close(actual, expected)
+
+
+@pytest.mark.flash_attn_varlen_func_w8a8
+@pytest.mark.skipif(vendor_name != "mthreads", reason="MUSA D256 decode")
+@pytest.mark.skipif(not _supports_fp8_backend(), reason="Requires FP8 accelerator")
+@pytest.mark.parametrize("fp8_dtype", W8A8_FP8_DTYPES)
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("return_lse", [False, True])
+@pytest.mark.parametrize("num_splits", [0, 1, 32])
+def test_flash_attn_varlen_func_w8a8_fp8_d256_decode(
+    fp8_dtype, dtype, return_lse, num_splits
+):
+    utils.init_seed(20261212)
+    q_lengths, k_lengths = [0, 1, 1, 1, 1], [0, 0, 1, 32, 257]
+    heads, kvheads, page_size = 4, 2, 16
+    q = torch.randn((4, heads, 256), device=device).to(fp8_dtype)
+    # Strided caches and output exercise independent row/page strides.
+    k = torch.randn((64, page_size, kvheads, 256), device=device).to(fp8_dtype)[::2]
+    v = torch.randn((128, page_size, kvheads, 256), device=device).to(fp8_dtype)[::4]
+    table = (
+        torch.randperm(32, device=device)[:17].to(torch.int32)[None, :].expand(5, 17)
+    )
+    cuq = _cu_seqlens_from_lengths(q_lengths, device)
+    used = torch.tensor(k_lengths, device=device, dtype=torch.int32)
+    max_k = 73728  # A bound, deliberately much larger than every actual length.
+    qs = torch.rand((5, heads, 1), device=device) * 0.2 + 0.1
+    ks = torch.rand((5, kvheads, max_k // 128), device=device) * 0.2 + 0.1
+    vs = torch.rand_like(ks) * 0.2 + 0.1
+    out = torch.empty((8, heads, 256), device=device, dtype=dtype)[::2]
+    actual = w8a8_varlen(
+        q,
+        k,
+        v,
+        1,
+        cuq,
+        max_k,
+        seqused_k=used,
+        block_table=table,
+        q_descale=qs,
+        k_descale=ks,
+        v_descale=vs,
+        out=out,
+        num_splits=num_splits,
+        scheduler_metadata=torch.zeros((21,), device=device, dtype=torch.int32),
+        causal=True,
+        return_softmax_lse=return_lse,
+    )
+    if return_lse:
+        actual, lse = actual
+    assert actual is out
+    expected = torch.zeros_like(out)
+    expected_lse = torch.full((heads, 4), float("inf"), device=device)
+    for batch, length in enumerate(k_lengths[1:], 1):
+        if length == 0:
+            continue
+        row = batch - 1
+        tokens = torch.arange(length, device=device)
+        pages = table[batch, tokens // page_size].long()
+        key = k.float()[pages, tokens % page_size]
+        value = v.float()[pages, tokens % page_size]
+        key = key * ks[batch, :, tokens // 128].T[:, :, None]
+        value = value * vs[batch, :, tokens // 128].T[:, :, None]
+        key = key.repeat_interleave(heads // kvheads, dim=1)
+        value = value.repeat_interleave(heads // kvheads, dim=1)
+        query = q[row].float() * qs[batch]
+        scores = torch.einsum("hd,nhd->hn", query, key) * (256**-0.5)
+        expected[row] = torch.einsum("hn,nhd->hd", scores.softmax(-1), value).to(dtype)
+        expected_lse[:, row] = scores.logsumexp(-1)
+    torch.testing.assert_close(actual, expected, atol=0.003, rtol=0.01)
+    if return_lse:
+        torch.testing.assert_close(lse, expected_lse, atol=2e-5, rtol=2e-5)
+
+
+@pytest.mark.flash_attn_varlen_func_w8a8
+@pytest.mark.skipif(vendor_name != "mthreads", reason="MUSA D256 schedule validation")
+@pytest.mark.skipif(not _supports_fp8_backend(), reason="Requires FP8 accelerator")
+def test_flash_attn_varlen_func_w8a8_fp8_d256_schedule_validation():
+    q = torch.empty((1, 4, 256), device=device, dtype=_get_fp8_dtype())
+    k = torch.empty((1, 16, 2, 256), device=device, dtype=q.dtype)
+    cuq = torch.tensor([0, 1], device=device, dtype=torch.int32)
+    args = (q, k, k, 1, cuq, 1)
+    for hint in (-1, 33, 1.5):
+        with pytest.raises(ValueError, match="num_splits"):
+            w8a8_varlen(*args, num_splits=hint)
+    invalid_metadata = (
+        torch.empty((9,), device=device, dtype=torch.int64),
+        torch.empty((3, 3), device=device, dtype=torch.int32),
+        torch.empty((18,), device=device, dtype=torch.int32)[::2],
+        torch.empty((9,), device="cpu", dtype=torch.int32),
+    )
+    for metadata in invalid_metadata:
+        with pytest.raises(ValueError, match="scheduler_metadata"):
+            w8a8_varlen(*args, scheduler_metadata=metadata)
+
+
+@pytest.mark.flash_attn_varlen_func_w8a8
+@pytest.mark.skipif(vendor_name != "mthreads", reason="MUSA short-query tile coverage")
+@pytest.mark.skipif(not _supports_fp8_backend(), reason="Requires FP8 accelerator")
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("heads", [(4, 1), (16, 2)])
+@pytest.mark.parametrize("alibi,softcap", [(False, 0.0), (True, 0.0), (False, 10.0)])
+@pytest.mark.parametrize("max_q", [31, 121])
+def test_flash_attn_varlen_func_w8a8_fp8_d256_short_queries(
+    dtype, heads, alibi, softcap, max_q
+):
+    _check_ordinary_paged_shapes(
+        [(1, 1), (12, 1025), (max_q, 2051)], heads, 256, 32, dtype, alibi, softcap, 256
+    )
+
+
+@pytest.mark.flash_attn_varlen_func_w8a8
+@pytest.mark.skipif(vendor_name != "mthreads", reason="MUSA device context")
+@pytest.mark.skipif(not _supports_fp8_backend(), reason="Requires FP8 accelerator")
+def test_flash_attn_varlen_func_w8a8_fp8_d256_decode_device(monkeypatch):
+    if torch_device_fn.device_count() < 2:
+        pytest.skip("Requires two accelerator devices")
+    backend = importlib.import_module(
+        "flaggems_vllm.runtime.backend._mthreads.ops.flash_attn_varlen_func_w8a8_fp8"
+    )
+    original = backend._mha_decode_fp8
+    observed = []
+
+    def check_device(*args, **kwargs):
+        observed.append(torch_device_fn.current_device())
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(backend, "_mha_decode_fp8", check_device)
+    with torch_device_fn.device(1):
+        target = torch.device(f"{device}:1")
+        q = torch.ones((1, 4, 256), device=target).to(_get_fp8_dtype())
+        k = torch.ones((1, 16, 2, 256), device=target).to(q.dtype)
+        v = torch.full((1, 16, 2, 256), 2.0, device=target).to(q.dtype)
+        cuq = torch.tensor([0, 1], device=target, dtype=torch.int32)
+        used = torch.tensor([1], device=target, dtype=torch.int32)
+        table = torch.zeros((1, 1), device=target, dtype=torch.int32)
+        scale = torch.tensor(0.5, device=target)
+    with torch_device_fn.device(0):
+        result = w8a8_varlen(
+            q,
+            k,
+            v,
+            1,
+            cuq,
+            1,
+            seqused_k=used,
+            block_table=table,
+            q_descale=scale,
+            k_descale=scale,
+            v_descale=scale,
+        )
+        assert torch_device_fn.current_device() == 0
+    assert observed == [1]
+    assert result.device == q.device
+    torch.testing.assert_close(result, torch.ones_like(result), rtol=0, atol=0)

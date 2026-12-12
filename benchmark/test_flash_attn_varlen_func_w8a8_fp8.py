@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import json
 import math
 
 import pytest
@@ -144,6 +145,9 @@ def baseline_flash_attn_varlen_func_w8a8_fp8(
     w8a8_out,
     seqused_k=None,
     block_table=None,
+    num_splits=0,
+    scheduler_metadata=None,
+    capture=None,
 ):
     if vendor_name == "mthreads":
         # vLLM has no MUSA FA2 backend; compare with the repository BF16 FA2.
@@ -202,6 +206,9 @@ def gems_flash_attn_varlen_func_w8a8_fp8(
     w8a8_out,
     seqused_k=None,
     block_table=None,
+    num_splits=0,
+    scheduler_metadata=None,
+    capture=None,
 ):
     return w8a8_varlen(
         q_fp8,
@@ -219,6 +226,8 @@ def gems_flash_attn_varlen_func_w8a8_fp8(
         q_descale=q_descale,
         k_descale=k_descale,
         v_descale=v_descale,
+        num_splits=num_splits,
+        scheduler_metadata=scheduler_metadata,
     )
 
 
@@ -315,6 +324,25 @@ def _ordinary_paged_shapes():
 
 class FlashAttnVarlenFuncW8A8FP8Benchmark(base.GenericBenchmark):
     def set_shapes(self, shape_file_path=None):
+        if shape_file_path and str(shape_file_path).endswith(".json"):
+            from tools.benchmark_metax_int8_real_shapes import read_captured_shape
+
+            with open(shape_file_path) as source:
+                entries = json.load(source)
+            merged = {}
+            for index, entry in enumerate(entries):
+                read_captured_shape(entry)
+                key = (entry["labels"], tuple(entry["shape"]))
+                if key in merged:
+                    merged[key]["count"] += entry["count"]
+                else:
+                    merged[key] = dict(entry, index=index)
+            self.shapes = sorted(
+                merged.values(), key=lambda entry: (-entry["count"], entry["index"])
+            )
+            if base.Config.bench_level != base.consts.BenchLevel.COMPREHENSIVE:
+                self.shapes = self.shapes[:10]
+            return
         all_shapes = []
 
         for batch in (1, 2, 4, 8):
@@ -413,6 +441,48 @@ def _make_cu_seqlens(seq_lens, device):
 
 
 def flash_attn_varlen_func_w8a8_fp8_input_fn(config, dtype, device):
+    if isinstance(config, dict):
+        from tools.benchmark_metax_int8_real_shapes import build
+
+        captured = build(
+            config, config["index"], torch, device=device, quant_dtype=_get_fp8_dtype()
+        )
+        dims = captured["d"]
+        args = (
+            *captured["bf16"],
+            *captured["qkv"],
+            *captured["descales"],
+            dims["max_seqlen_q"],
+            captured["cuq"],
+            dims["max_seqlen_k"],
+            None,
+            dims["q_dim2"] ** -0.5,
+            bool(dims["causal"]),
+            torch.empty_like(captured["bf16"][0]),
+            torch.empty(captured["qkv"][0].shape, device=device, dtype=dtype),
+            captured["used"],
+            captured["table"],
+        )
+        options = dict(
+            num_splits=dims["num_splits"],
+            scheduler_metadata=captured["metadata"],
+            capture=dict(
+                index=config["index"],
+                count=config["count"],
+                qlens=captured["qlens"],
+                klens=captured["klens"],
+                num_splits=dims["num_splits"],
+            ),
+        )
+        torch.testing.assert_close(
+            gems_flash_attn_varlen_func_w8a8_fp8(*args, **options),
+            baseline_flash_attn_varlen_func_w8a8_fp8(*args, **options),
+            atol=0.03,
+            rtol=0.03,
+            check_dtype=False,
+        )
+        yield (*args, options)
+        return
     if len(config) == 9:
         yield from _paged_w8a8_input_fn(config, dtype, device)
         return
