@@ -12,6 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from functools import partial
+
 import torch
 import triton
 import triton.language as tl
@@ -20,6 +22,7 @@ from flaggems_vllm import runtime
 from flaggems_vllm.ops.flash_attn_varlen_func_w8a8_fp8 import (
     _flash_attn_varlen_func_w8a8_fp8,
     _load_fp8_block_descales,
+    _normalize_dense_descale,
     apply_alibi,
     apply_mask,
     apply_softcap,
@@ -514,17 +517,19 @@ def flash_varlen_fwd_kernel_tle(
     v_ptr_base = v_ptr + kv_hid * v_head_stride
     q_rows = m_block * BLOCK_M + tl.arange(0, BLOCK_M)
     q_cols = tl.arange(0, BLOCK_K)
-    # Masked pointer copies write zero to every masked shared-memory element.
-    tle.gpu.copy(
+    # MUSA CommonIR cannot lower masked gpu.copy. Load with zero-filled tails
+    # and publish the complete tile directly, without buffered helper arguments.
+    q_tile = tl.load(
         q_ptr
         + q_offset
         + q_row_offset
         + q_rows[:, None] * q_row_stride
         + q_cols[None, :],
-        sQ,
-        (BLOCK_M, BLOCK_K),
         mask=(q_rows[:, None] < q_len) & (q_cols[None, :] < LOAD_D),
+        other=0.0,
     )
+    tl.store(tle.gpu.local_ptr(sQ), q_tile)
+    tl.debug_barrier()
     acc_ = tl.zeros((BLOCK_M, BLOCK_D), dtype=tl.float32)
     rowmax_ = tl.full([BLOCK_M], float("-inf"), dtype=tl.float32)
     rowsum_ = tl.zeros([BLOCK_M], dtype=tl.float32)
@@ -565,18 +570,18 @@ def flash_varlen_fwd_kernel_tle(
             )
             kv_writer.commit(kv_iteration)
         else:
-            tle.gpu.copy(
+            k_values = tl.load(
                 k_ptr_seq + kv_rows[:, None] * k_row_stride + k_cols[None, :],
-                sK,
-                (BLOCK_N, BLOCK_K),
                 mask=(kv_rows[:, None] < k_len) & (k_cols[None, :] < LOAD_D),
+                other=0.0,
             )
-            tle.gpu.copy(
+            v_values = tl.load(
                 v_ptr_seq + kv_rows[:, None] * v_row_stride + v_cols[None, :],
-                sV,
-                (BLOCK_N, BLOCK_D),
                 mask=(kv_rows[:, None] < k_len) & (v_cols[None, :] < LOAD_D),
+                other=0.0,
             )
+            tl.store(tle.gpu.local_ptr(sK), k_values)
+            tl.store(tle.gpu.local_ptr(sV), v_values)
         (q_descale, k_descale, v_descale) = _load_fp8_block_descales(
             q_descale_ptr,
             k_descale_ptr,
@@ -696,18 +701,18 @@ def flash_varlen_fwd_kernel_tle(
             )
             kv_writer.commit(kv_iteration)
         else:
-            tle.gpu.copy(
+            k_values = tl.load(
                 k_ptr_seq + kv_rows[:, None] * k_row_stride + k_cols[None, :],
-                sK,
-                (BLOCK_N, BLOCK_K),
                 mask=(kv_rows[:, None] < k_len) & (k_cols[None, :] < LOAD_D),
+                other=0.0,
             )
-            tle.gpu.copy(
+            v_values = tl.load(
                 v_ptr_seq + kv_rows[:, None] * v_row_stride + v_cols[None, :],
-                sV,
-                (BLOCK_N, BLOCK_D),
                 mask=(kv_rows[:, None] < k_len) & (v_cols[None, :] < LOAD_D),
+                other=0.0,
             )
+            tl.store(tle.gpu.local_ptr(sK), k_values)
+            tl.store(tle.gpu.local_ptr(sV), v_values)
         (q_descale, k_descale, v_descale) = _load_fp8_block_descales(
             q_descale_ptr,
             k_descale_ptr,
@@ -909,6 +914,21 @@ def _get_varlen_fwd_config(
     if head_size not in (64, 128) and not is_paged:
         cfg_params.update(BLOCK_M=64, BLOCK_N=64, num_warps=4, num_stages=1)
     max_seqlen_q = args[_FWD_PARAM_INDEX["seqlen_q"]]
+    if (
+        is_paged
+        and head_size == 256
+        and args[0].dtype == torch.float8_e4m3fn
+        and 1 < max_seqlen_q <= 128
+        and args[_FWD_PARAM_INDEX["seqlen_k"]] >= 1024
+    ):
+        # A wider KV tile halves the serial iterations for long caches.
+        # Use M16 for the smallest queries to avoid padding them to M32.
+        cfg_params.update(
+            BLOCK_M=16 if max_seqlen_q <= 32 else 32,
+            BLOCK_N=128,
+            num_warps=4,
+            num_stages=1,
+        )
     if _use_small_pv_half(args[0], max_seqlen_q, is_paged):
         # The ordinary kernel preserves FP8 QK and uses the selected half PV
         # callback for short D64 workloads. It keeps its short-KV dispatch.
@@ -982,7 +1002,194 @@ def _get_varlen_fwd_config(
     return cfg_params
 
 
-def _mha_varlan_fwd(*args, **kwargs):
+@libentry()
+@triton.jit
+def _paged_decode_fp8(
+    Q,
+    K,
+    V,
+    O,
+    LSE,
+    CUQ,
+    USED,
+    TABLE,
+    QS,
+    KS,
+    VS,
+    q_row,
+    q_head,
+    k_page,
+    k_row,
+    k_head,
+    v_page,
+    v_row,
+    v_head,
+    o_row,
+    o_head,
+    table_row,
+    qs_batch,
+    qs_head,
+    ks_batch,
+    ks_head,
+    ks_block,
+    vs_batch,
+    vs_head,
+    vs_block,
+    TOTAL_Q: tl.constexpr,
+    GROUP: tl.constexpr,
+    PAGE: tl.constexpr,
+    SCALE: tl.constexpr,
+    NEED_LSE: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+):
+    batch = tl.program_id(0)
+    head = tl.program_id(1)
+    kvhead = head // GROUP
+    row = tl.load(CUQ + batch).to(tl.int64)
+    end = tl.load(CUQ + batch + 1)
+    length = tl.load(USED + batch)
+    if row < end:
+        d = tl.arange(0, 256)
+        if length == 1:
+            # Actual request length, independent of the declared KV bound.
+            # A singleton softmax has probability one; QK is only needed for LSE.
+            page = tl.load(TABLE + batch * table_row).to(tl.int64)
+            vs = tl.load(VS + batch * vs_batch + kvhead * vs_head)
+            value = tl.load(V + page * v_page + kvhead * v_head + d).to(tl.float32)
+            result = value * vs
+            if NEED_LSE:
+                query = tl.load(Q + row * q_row + head * q_head + d).to(tl.float32)
+                key = tl.load(K + page * k_page + kvhead * k_head + d).to(tl.float32)
+                qs = tl.load(QS + batch * qs_batch + head * qs_head)
+                ks = tl.load(KS + batch * ks_batch + kvhead * ks_head)
+                lse = tl.sum(query * key, 0) * (qs * ks * SCALE)
+        else:
+            query = tl.load(Q + row * q_row + head * q_head + d).to(tl.float32)
+            qs = tl.load(QS + batch * qs_batch + head * qs_head)
+            maximum = float("-inf")
+            denominator = 0.0
+            result = tl.full((256,), 0.0, tl.float32)
+            n = tl.arange(0, BLOCK_N)
+            for start in range(0, length, BLOCK_N):
+                tokens = start + n
+                valid = tokens < length
+                pages = tl.load(
+                    TABLE + batch * table_row + tokens // PAGE, valid, 0
+                ).to(tl.int64)
+                key = tl.load(
+                    K
+                    + pages[:, None] * k_page
+                    + (tokens % PAGE)[:, None] * k_row
+                    + kvhead * k_head
+                    + d[None, :],
+                    valid[:, None],
+                    0.0,
+                ).to(tl.float32)
+                ks = tl.load(
+                    KS + batch * ks_batch + kvhead * ks_head
+                    + (tokens // 128) * ks_block,
+                    valid,
+                    0.0,
+                )
+                scores = tl.sum(key * query[None, :], 1) * (qs * ks * SCALE)
+                scores = tl.where(valid, scores, float("-inf"))
+                next_maximum = tl.maximum(maximum, tl.max(scores, 0))
+                alpha = tl.exp(maximum - next_maximum)
+                probabilities = tl.exp(scores - next_maximum)
+                value = tl.load(
+                    V
+                    + pages[:, None] * v_page
+                    + (tokens % PAGE)[:, None] * v_row
+                    + kvhead * v_head
+                    + d[None, :],
+                    valid[:, None],
+                    0.0,
+                ).to(tl.float32)
+                vs = tl.load(
+                    VS + batch * vs_batch + kvhead * vs_head
+                    + (tokens // 128) * vs_block,
+                    valid,
+                    0.0,
+                )
+                result = result * alpha + tl.sum(
+                    value * (probabilities * vs)[:, None], 0
+                )
+                denominator = denominator * alpha + tl.sum(probabilities, 0)
+                maximum = next_maximum
+            result = result / tl.where(denominator > 0.0, denominator, 1.0)
+            if NEED_LSE:
+                lse = tl.where(
+                    length > 0, maximum + tl.log(denominator), float("inf")
+                )
+        tl.store(O + row * o_row + head * o_head + d, result)
+        if NEED_LSE:
+            tl.store(LSE + head * TOTAL_Q + row, lse)
+
+
+def _mha_decode_fp8(args, kwargs, need_lse):
+    # Public validation has already checked layout, dtype, head grouping and out.
+    q, k, v, out, cuq, _, used, _, table = args[:9]
+    batch = cuq.numel() - 1
+    heads, kvheads = q.shape[1], k.shape[2]
+    scales = [
+        _normalize_dense_descale(kwargs.get(name), batch, h, n, q.device, name)
+        for name, h, n in (
+            ("q_descale", heads, 1),
+            ("k_descale", kvheads, triton.cdiv(args[11], 128)),
+            ("v_descale", kvheads, triton.cdiv(args[11], 128)),
+        )
+    ]
+    qs, ks, vs = scales
+    if out is None:
+        out = torch.empty_like(q, dtype=torch.bfloat16)
+    lse = torch.empty((heads, q.shape[0]), device=q.device, dtype=torch.float32)
+    _paged_decode_fp8[(batch, heads)](
+        q,
+        k,
+        v,
+        out,
+        lse,
+        cuq,
+        used,
+        table,
+        qs,
+        ks,
+        vs,
+        q.stride(0),
+        q.stride(1),
+        *k.stride()[:3],
+        *v.stride()[:3],
+        out.stride(0),
+        out.stride(1),
+        table.stride(0),
+        qs.stride(0),
+        qs.stride(1),
+        *ks.stride(),
+        *vs.stride(),
+        q.shape[0],
+        heads // kvheads,
+        k.shape[1],
+        args[13],
+        need_lse,
+        32,
+        num_warps=4,
+        num_stages=1,
+    )
+    return out, q, k, v, lse, None, None, None
+
+
+def _mha_varlan_fwd(*args, need_lse=True, **kwargs):
+    if (
+        args[0].shape[-1] == 256
+        and args[8] is not None
+        and args[10] == 1
+        and args[9] is None
+        and args[16] < 0
+        and args[17] < 0
+        and args[18] == 0.0
+    ):
+        with torch_device_fn.device(args[0].device):
+            return _mha_decode_fp8(args, kwargs, need_lse)
     # The shared public wrapper supplies q, page_table and max_seqlen_q at
     # these fixed positions. Paged and E5M2 keep the existing FP8 callback.
     pv_dot = (
@@ -1037,11 +1244,30 @@ def flash_attn_varlen_func_w8a8_fp8(
 
     Q/K/V use E4M3FN or E5M2 with descales per logical 128-token block.
     The output uses ``out.dtype`` when provided, or BF16 otherwise.
+    D256 accepts split caps in [0, 32] and opaque scheduler metadata. The
+    current backend selects one split and builds its own schedule.
     """
     if torch_device_fn.get_device_capability()[0] < 3:
         raise NotImplementedError(
             "W8A8 FP8 attention requires MUSA capability 3 or newer"
         )
+    if q.ndim == 3 and q.shape[-1] == 256:
+        if not isinstance(num_splits, int) or not 0 <= num_splits <= 32:
+            raise ValueError("D256 num_splits must be an integer in [0, 32]")
+        if scheduler_metadata is not None and (
+            scheduler_metadata.dtype != torch.int32
+            or scheduler_metadata.device != q.device
+            or scheduler_metadata.ndim != 1
+            or not scheduler_metadata.is_contiguous()
+        ):
+            raise ValueError(
+                "scheduler_metadata must be contiguous 1D int32 on q.device"
+            )
+        # The hint caps KV splits. This backend currently schedules one split,
+        # which satisfies every positive cap, and constructs its own schedule
+        # instead of interpreting another implementation's opaque metadata.
+        num_splits = 0
+        scheduler_metadata = None
     return _flash_attn_varlen_func_w8a8_fp8(
         q=q,
         k=k,
@@ -1076,5 +1302,5 @@ def flash_attn_varlen_func_w8a8_fp8(
         fp8_dtypes=(torch.float8_e4m3fn, torch.float8_e5m2),
         allow_gqa=True,
         use_dense=False,
-        varlen_fwd=_mha_varlan_fwd,
+        varlen_fwd=partial(_mha_varlan_fwd, need_lse=return_softmax_lse),
     )

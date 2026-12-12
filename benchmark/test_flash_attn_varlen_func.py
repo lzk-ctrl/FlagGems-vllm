@@ -96,7 +96,8 @@ class FlashAttnVarlenBenchmark(base.Benchmark):
                 )
         return super().get_latency(op, *args, **kwargs)
 
-    def set_shapes(self, shape_file_path: Optional[List[Any]] = None):
+    @staticmethod
+    def qwen36_paged_shapes():
         # Collected from Qwen3.6-35B-A3B: six TP1 cases followed by six TP4 cases.
         all_cu_seq_lens_q = [
             # TP1: short prefill (qwen36_tp1_p1024d1024_l0002).
@@ -226,7 +227,10 @@ class FlashAttnVarlenBenchmark(base.Benchmark):
             )
         ]
 
-        self.shapes = all_configs
+        return all_configs
+
+    def set_shapes(self, shape_file_path: Optional[List[Any]] = None):
+        self.shapes = self.qwen36_paged_shapes()
 
     def get_input_iter(self, dtype):
         for config in self.shapes:
