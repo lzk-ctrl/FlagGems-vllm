@@ -409,6 +409,13 @@ class FlashAttnVarlenFuncW8A8FP8Benchmark(base.GenericBenchmark):
             (dimension_q, dimension_kv, 8, 192, True),
             (1, 4096, 8, 256, False),
         ]
+        if vendor_name == "mthreads":
+            from .test_flash_attn_varlen_func import FlashAttnVarlenBenchmark
+
+            # Match the PPU W8A8 core: six request classes for each of TP1/TP4.
+            # Keep the original dense/ragged cases in comprehensive coverage.
+            core_shapes = FlashAttnVarlenBenchmark.qwen36_paged_shapes()
+            all_shapes.extend(core_shapes)
         self.shapes = (
             all_shapes
             if base.Config.bench_level == base.consts.BenchLevel.COMPREHENSIVE
