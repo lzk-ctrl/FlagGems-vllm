@@ -121,7 +121,9 @@ class FlashAttnVarlenInt8Benchmark(FlashAttnVarlenBenchmark):
         # Match vLLM runner._build_common_attn_metadata: distinct sequential
         # cache blocks per request, including unused slots for shorter requests.
         batch = len(config[1])
-        args[17] = torch.arange(config[6], dtype=torch.int32, device=device).reshape(
+        # The parent may repage the KV cache after reading the workload config.
+        num_blocks = args[1].shape[0]
+        args[17] = torch.arange(num_blocks, dtype=torch.int32, device=device).reshape(
             batch, -1
         )
         return tuple(args)
