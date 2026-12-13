@@ -45,6 +45,42 @@ DESCALE_BLOCK = 128
 
 vendor_name = flaggems_vllm.vendor_name
 
+# FlagOSTune 0773f8e4, Qwen3.6-35B-A3B: (Q heads, KV heads, Q lengths, KV lengths).
+# Allocate 12 core cases in proportion to 9520 decode, 5440 mixed and 1100
+# prefill calls. Keep additional specializations out of cold-start CI.
+HYGON_QWEN36_CORE = (
+    (16, 2, (1,), (1,)),
+    (16, 2, (1,) * 512, (1,) * 512),
+    (16, 2, (1,) * 512, (32,) * 512),
+    (8, 1, (1,) * 64, (256,) * 64),
+    (4, 1, (1,) * 176, (1,) * 176),
+    (4, 1, (1,) * 512, (1,) * 512),
+    (4, 1, (1,) * 512, (32,) * 512),
+    (
+        16,
+        2,
+        (1, 1, 1, 1, 42, 4106, 4106, 4106, 4020),
+        (4110, 4108, 4107, 4107, 4106, 4106, 4106, 4106, 4020),
+    ),
+    (4, 1, (1, 16383), (32781, 16383)),
+    (16, 2, (1, 16383), (65549, 32755)),
+    (4, 1, (1, 1, 1, 64), (65560, 65554, 65550, 65547)),
+    (16, 2, (1035,), (1035,)),
+)
+HYGON_QWEN36_EXTRA = (
+    (16, 2, (1,) * 176, (1,) * 176),
+    (8, 1, (1,) * 32, (1,) * 32),
+    (4, 1, (1,), (1,)),
+    (4, 1, (1, 4107, 4106, 4106, 4064), (4110, 4107, 4106, 4106, 4064)),
+    (
+        16,
+        2,
+        (1,) * 7 + (132,),
+        (32794, 32791, 32788, 32786, 32784, 32782, 32780, 32778),
+    ),
+    (4, 1, (16384,), (32768,)),
+)
+
 
 class FlashAttnVarlenInt8Benchmark(FlashAttnVarlenBenchmark):
     """Standard workloads and captured INT8 requests using the benchmark runner."""
@@ -83,9 +119,28 @@ class FlashAttnVarlenInt8Benchmark(FlashAttnVarlenBenchmark):
             # Explicit capture files define the entire requested workload.
             self.shapes = []
             return
+        self.shapes = []
+        if vendor_name == "hygon":
+            is_core = benchmark_config.Config.bench_level == BenchLevel.CORE
+            if is_core:
+                requests = HYGON_QWEN36_CORE
+            else:
+                requests = HYGON_QWEN36_CORE + HYGON_QWEN36_EXTRA
+            # Each row needs enough whole pages for the longest request.
+            page_size = 64
+            for heads, kv_heads, qlens, klens in requests:
+                cuq = tuple(accumulate(qlens, initial=0))
+                width = (max(klens) + page_size - 1) // page_size
+                pages = len(klens) * width
+                self.shapes.append(
+                    (cuq, klens, heads, kv_heads, 256, page_size, pages, False, None)
+                )
+            if is_core:
+                return
+
         # vllm/benchmarks/attention_benchmarks/configs/standard_attention.yaml
         # Each group is (request count, query length, total KV length).
-        # Preserve historical D128 coverage on the other backends.
+        # Keep D128 in Hygon comprehensive and on the other backends.
         workloads = [
             ((1, 512, 512),),
             ((1, 2048, 2048),),
@@ -106,7 +161,6 @@ class FlashAttnVarlenInt8Benchmark(FlashAttnVarlenBenchmark):
             ((1, 1024, 2048),),
             ((2, 1024, 4096),),
         ]
-        self.shapes = []
         for groups in workloads:
             qlens = tuple(q for count, q, kv in groups for _ in range(count))
             klens = tuple(kv for count, q, kv in groups for _ in range(count))
@@ -129,7 +183,7 @@ class FlashAttnVarlenInt8Benchmark(FlashAttnVarlenBenchmark):
         return tuple(args)
 
     def get_input_iter(self, dtype):
-        if vendor_name in ("metax", "thead"):
+        if vendor_name in ("hygon", "metax", "thead"):
             torch.manual_seed(0)
         for bf16_args in super().get_input_iter(dtype):
             q, k, v = bf16_args[:3]
