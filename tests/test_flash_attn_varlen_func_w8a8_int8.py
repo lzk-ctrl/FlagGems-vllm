@@ -964,6 +964,35 @@ def test_folded_causal_prefill_partial_query_tiles(query_length, dtype):
     )
 
 
+@pytest.mark.flash_attn_varlen_func_w8a8
+@pytest.mark.skipif(
+    flaggems_vllm.vendor_name != "hygon", reason="Hygon D256 paged prefill"
+)
+@pytest.mark.parametrize(
+    "qlens,klens,heads,kvheads,dtype,v_scale_factor",
+    [
+        ([4096], [4225], 4, 1, torch.bfloat16, 1.0),
+        ([4097, 0, 1], [4109, 0, 137], 16, 2, torch.float16, 16.0),
+    ],
+)
+def test_hygon_paged_d256_prefill(qlens, klens, heads, kvheads, dtype, v_scale_factor):
+    # Cover partial pages, unused table entries and both PV precision paths.
+    _run_case(
+        qlens,
+        klens,
+        dim=256,
+        heads=heads,
+        kvheads=kvheads,
+        dtype=dtype,
+        paged=True,
+        page_size=64,
+        extra_cache_pages=3,
+        causal=True,
+        broadcast_scales=True,
+        v_scale_factor=v_scale_factor,
+    )
+
+
 @pytest.mark.skipif(
     flaggems_vllm.vendor_name not in ("metax", "thead"), reason="D256 interface"
 )
