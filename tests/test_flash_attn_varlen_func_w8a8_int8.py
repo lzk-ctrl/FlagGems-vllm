@@ -965,18 +965,17 @@ def test_folded_causal_prefill_partial_query_tiles(query_length, dtype):
 
 
 @pytest.mark.flash_attn_varlen_func_w8a8
-@pytest.mark.skipif(
-    flaggems_vllm.vendor_name != "hygon", reason="Hygon D256 paged prefill"
-)
+@pytest.mark.skipif(flaggems_vllm.vendor_name != "hygon", reason="Hygon D256 paged GQA")
 @pytest.mark.parametrize(
     "qlens,klens,heads,kvheads,dtype,v_scale_factor",
     [
+        ([1, 0, 31, 1], [8193, 0, 8204, 8195], 4, 1, torch.bfloat16, 1.0),
         ([4096], [4225], 4, 1, torch.bfloat16, 1.0),
         ([4097, 0, 1], [4109, 0, 137], 16, 2, torch.float16, 16.0),
     ],
 )
-def test_hygon_paged_d256_prefill(qlens, klens, heads, kvheads, dtype, v_scale_factor):
-    # Cover partial pages, unused table entries and both PV precision paths.
+def test_hygon_paged_d256_gqa(qlens, klens, heads, kvheads, dtype, v_scale_factor):
+    # Exercise compact split KV and both packed V precision paths with partial pages.
     _run_case(
         qlens,
         klens,

@@ -553,9 +553,6 @@ def flash_attn_varlen_func_w8a8_int8(
         and total * heads <= 8192
     )
     splits = 32 if split_kv else 1
-    if split_kv:
-        # Parallelize long KV scans when the query grid has few tiles.
-        compact = False
     if split_kv or one_query:
         half_pv = True
         inline_half_pv = True
@@ -578,7 +575,8 @@ def flash_attn_varlen_func_w8a8_int8(
         8 if block_m >= 128 or (block_m == 64 and dim == 128 and not half_pv) else 4
     )
     grid = (
-        (triton.cdiv(total, query_tile) + batch - 1, 1, grid_heads)
+        # Compact tiles already encode the request, leaving Y for KV splits.
+        (triton.cdiv(total, query_tile) + batch - 1, splits, grid_heads)
         if compact
         else (triton.cdiv(max_seqlen_q, query_tile), batch * splits, grid_heads)
     )
