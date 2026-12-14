@@ -509,8 +509,8 @@ def _prune_gemm_configs(configs, named_args, **kwargs):
         wide_w8
         or wide_w4
         or (single_k and q == QUANT_TYPE_FP8_E4M3 and bm >= 64)
-        or (dense_narrow and w8)
-        or (mxfp4 and not first and (short_down or dense_narrow))
+        or dense_narrow
+        or (mxfp4 and short_down)
     ):
         dot_layouts.add(2)
     if wide_w4:
@@ -582,7 +582,7 @@ def _prune_gemm_configs(configs, named_args, **kwargs):
                 config.num_stages,
             )
             != (2, 128, 64, 8, 2)
-            or (q == QUANT_TYPE_FP8_E4M3 and dense_narrow)
+            or (dense_narrow and (packed_w4 or q == QUANT_TYPE_FP8_E4M3))
             or wide_w4
         )
         and (
@@ -641,6 +641,7 @@ def _accumulate_gemm(
         "BM",
     ],
     prune_configs_by={"early_config_prune": _prune_gemm_configs},
+    cache_version="dense-w4-row-major-v1",
 )
 @triton.jit
 def _gemm(
@@ -1177,7 +1178,8 @@ def _batch_config(r, e, k, n, quant_type_id, dtype, apply_router_weight_on_input
             and n == 256
             and k >= 2048
             and e >= 128
-            and r >= 384 * e
+            # Avoid padding a half-full second tile for every expert.
+            and r >= 512 * e
         ):
             bm = 256
     # The shared aligner has four stages and a quadratic expert-count buffer.
