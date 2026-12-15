@@ -15,6 +15,7 @@
 from functools import lru_cache
 from itertools import accumulate
 from pathlib import Path
+from typing import Tuple
 
 import pytest
 import torch
@@ -45,42 +46,6 @@ DESCALE_BLOCK = 128
 
 vendor_name = flaggems_vllm.vendor_name
 
-# FlagOSTune 0773f8e4, Qwen3.6-35B-A3B: (Q heads, KV heads, Q lengths, KV lengths).
-# Allocate 12 core cases in proportion to 9520 decode, 5440 mixed and 1100
-# prefill calls. Keep additional specializations out of cold-start CI.
-HYGON_QWEN36_CORE = (
-    (16, 2, (1,), (1,)),
-    (16, 2, (1,) * 512, (1,) * 512),
-    (16, 2, (1,) * 512, (32,) * 512),
-    (8, 1, (1,) * 64, (256,) * 64),
-    (4, 1, (1,) * 176, (1,) * 176),
-    (4, 1, (1,) * 512, (1,) * 512),
-    (4, 1, (1,) * 512, (32,) * 512),
-    (
-        16,
-        2,
-        (1, 1, 1, 1, 42, 4106, 4106, 4106, 4020),
-        (4110, 4108, 4107, 4107, 4106, 4106, 4106, 4106, 4020),
-    ),
-    (4, 1, (1, 16383), (32781, 16383)),
-    (16, 2, (1, 16383), (65549, 32755)),
-    (4, 1, (1, 1, 1, 64), (65560, 65554, 65550, 65547)),
-    (16, 2, (1035,), (1035,)),
-)
-HYGON_QWEN36_EXTRA = (
-    (16, 2, (1,) * 176, (1,) * 176),
-    (8, 1, (1,) * 32, (1,) * 32),
-    (4, 1, (1,), (1,)),
-    (4, 1, (1, 4107, 4106, 4106, 4064), (4110, 4107, 4106, 4106, 4064)),
-    (
-        16,
-        2,
-        (1,) * 7 + (132,),
-        (32794, 32791, 32788, 32786, 32784, 32782, 32780, 32778),
-    ),
-    (4, 1, (16384,), (32768,)),
-)
-
 
 class FlashAttnVarlenInt8Benchmark(FlashAttnVarlenBenchmark):
     """Standard workloads and captured INT8 requests using the benchmark runner."""
@@ -91,11 +56,24 @@ class FlashAttnVarlenInt8Benchmark(FlashAttnVarlenBenchmark):
         self.captured_shapes = []
         default_path = Path(self.DEFAULT_SHAPE_FILES)
         path = Path(shape_file_path) if shape_file_path else default_path
-        if vendor_name == "thead":
-            if path.resolve() == default_path.resolve():
-                # Reuse the existing Qwen3.6 D256 representative workloads.
-                super().set_shapes(str(path))
+        is_default = path.resolve() == default_path.resolve()
+        if is_default and vendor_name in ("hygon", "thead"):
+            super().set_shapes(str(path))
+            if vendor_name == "thead":
                 return
+            self.shapes = [
+                (*shape[:5], *self.page_layout(shape[1]), *shape[7:])
+                for shape in self.shapes
+            ]
+            if (
+                benchmark_config.Config.bench_level == BenchLevel.CORE
+                or benchmark_config.Config.query
+            ):
+                return
+        else:
+            self.shapes = []
+
+        if vendor_name == "thead":
             with path.open() as stream:
                 data = yaml.safe_load(stream)
             if isinstance(data, list):
@@ -116,32 +94,11 @@ class FlashAttnVarlenInt8Benchmark(FlashAttnVarlenBenchmark):
             )
             if benchmark_config.Config.bench_level == BenchLevel.CORE:
                 self.captured_shapes = self.captured_shapes[:10]
-            # Explicit capture files define the entire requested workload.
-            self.shapes = []
             return
-        self.shapes = []
-        if vendor_name == "hygon":
-            is_core = benchmark_config.Config.bench_level == BenchLevel.CORE
-            if is_core:
-                requests = HYGON_QWEN36_CORE
-            else:
-                requests = HYGON_QWEN36_CORE + HYGON_QWEN36_EXTRA
-            # Each row needs enough whole pages for the longest request.
-            page_size = 64
-            for heads, kv_heads, qlens, klens in requests:
-                cuq = tuple(accumulate(qlens, initial=0))
-                width = (max(klens) + page_size - 1) // page_size
-                pages = len(klens) * width
-                self.shapes.append(
-                    (cuq, klens, heads, kv_heads, 256, page_size, pages, False, None)
-                )
-            if is_core:
-                return
 
         # vllm/benchmarks/attention_benchmarks/configs/standard_attention.yaml
         # Each group is (request count, query length, total KV length).
-        # Keep D128 in Hygon comprehensive and on the other backends.
-        workloads = [
+        standard_groups = [
             ((1, 512, 512),),
             ((1, 2048, 2048),),
             ((1, 4096, 4096),),
@@ -161,12 +118,33 @@ class FlashAttnVarlenInt8Benchmark(FlashAttnVarlenBenchmark):
             ((1, 1024, 2048),),
             ((2, 1024, 4096),),
         ]
-        for groups in workloads:
+        standard = [(32, 8, 128, groups) for groups in standard_groups]
+        if vendor_name == "hygon":
+            extra_path = (
+                default_path.parent / "model_shapes/Qwen3.6-35B-A3B_int8_varlen.yaml"
+            )
+            with (extra_path if is_default else path).open() as stream:
+                extra = yaml.safe_load(stream)[self.op_name]["shapes"]
+            # Explicit shape files define the entire requested workload.
+            workloads = extra + standard if is_default else extra
+        else:
+            workloads = standard
+
+        for heads, kv_heads, head_dim, groups in workloads:
             qlens = tuple(q for count, q, kv in groups for _ in range(count))
             klens = tuple(kv for count, q, kv in groups for _ in range(count))
             cuq = (0, *accumulate(qlens))
-            num_blocks = len(klens) * ((max(klens) + 15) // 16)
-            self.shapes.append((cuq, klens, 32, 8, 128, 16, num_blocks, False, None))
+            page_size, pages = self.page_layout(klens)
+            self.shapes.append(
+                (cuq, klens, heads, kv_heads, head_dim, page_size, pages, False, None)
+            )
+
+    @staticmethod
+    def page_layout(kv_lengths: Tuple[int, ...]) -> Tuple[int, int]:
+        # Sequential tables need whole pages per row, even for short requests.
+        page_size = 64 if vendor_name == "hygon" else 16
+        width = (max(kv_lengths) + page_size - 1) // page_size
+        return page_size, len(kv_lengths) * width
 
     def flash_attn_varlen_input_fn(self, config, dtype, device):
         args = list(super().flash_attn_varlen_input_fn(config, dtype, device))
