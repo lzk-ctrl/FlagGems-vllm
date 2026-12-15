@@ -57,6 +57,7 @@ class FlashAttnVarlenInt8Benchmark(FlashAttnVarlenBenchmark):
         default_path = Path(self.DEFAULT_SHAPE_FILES)
         path = Path(shape_file_path) if shape_file_path else default_path
         is_default = path.resolve() == default_path.resolve()
+        self.shapes = []
         if is_default and vendor_name in ("hygon", "thead"):
             super().set_shapes(str(path))
             if vendor_name == "thead":
@@ -70,8 +71,6 @@ class FlashAttnVarlenInt8Benchmark(FlashAttnVarlenBenchmark):
                 or benchmark_config.Config.query
             ):
                 return
-        else:
-            self.shapes = []
 
         if vendor_name == "thead":
             with path.open() as stream:
@@ -98,7 +97,8 @@ class FlashAttnVarlenInt8Benchmark(FlashAttnVarlenBenchmark):
 
         # vllm/benchmarks/attention_benchmarks/configs/standard_attention.yaml
         # Each group is (request count, query length, total KV length).
-        standard_groups = [
+        # Preserve historical D128 coverage on the other backends.
+        workloads = [
             ((1, 512, 512),),
             ((1, 2048, 2048),),
             ((1, 4096, 4096),),
@@ -118,19 +118,14 @@ class FlashAttnVarlenInt8Benchmark(FlashAttnVarlenBenchmark):
             ((1, 1024, 2048),),
             ((2, 1024, 4096),),
         ]
-        standard = [(32, 8, 128, groups) for groups in standard_groups]
+        configs = [(32, 8, 128, groups) for groups in workloads]
         if vendor_name == "hygon":
-            extra_path = (
-                default_path.parent / "model_shapes/Qwen3.6-35B-A3B_int8_varlen.yaml"
-            )
-            with (extra_path if is_default else path).open() as stream:
+            with path.open() as stream:
                 extra = yaml.safe_load(stream)[self.op_name]["shapes"]
             # Explicit shape files define the entire requested workload.
-            workloads = extra + standard if is_default else extra
-        else:
-            workloads = standard
+            configs = extra + configs if is_default else extra
 
-        for heads, kv_heads, head_dim, groups in workloads:
+        for heads, kv_heads, head_dim, groups in configs:
             qlens = tuple(q for count, q, kv in groups for _ in range(count))
             klens = tuple(kv for count, q, kv in groups for _ in range(count))
             cuq = (0, *accumulate(qlens))
