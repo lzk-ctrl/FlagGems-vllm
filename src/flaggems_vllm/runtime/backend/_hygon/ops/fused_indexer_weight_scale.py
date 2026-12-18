@@ -20,6 +20,20 @@ from flaggems_vllm.utils import libentry
 
 
 @libentry()
+@triton.jit(
+    do_not_specialize=["weights", "scales", "output", "total", "scale"],
+    do_not_specialize_on_alignment=["weights", "scales", "output"],
+)
+def decode_weight_scale(weights, scales, output, scale, total, BLOCK: tl.constexpr):
+    offsets = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    # The last wave can load a full tile without reading outside either input.
+    index = tl.minimum(offsets, total - 1)
+    weight = tl.load(weights + index).to(tl.float32)
+    query = tl.load(scales + index)
+    tl.store(output + offsets, (weight * query) * scale, offsets < total)
+
+
+@libentry()
 @triton.jit(do_not_specialize=["scale"])
 def indexer_weight_scale_kernel(
     weights_ptr,
@@ -75,8 +89,16 @@ def fused_indexer_weight_scale(
     total = tokens * heads
     if total == 0:
         return output
-    # Round0 fixes the launch geometry to establish an untuned Hygon baseline.
-    block = 256
+    dense = weights.is_contiguous() and q_scale.is_contiguous()
+    if dense and total <= 8192:
+        # One wave per tile keeps decode parallel without specializing on token count.
+        block = 128
+        decode_weight_scale[(triton.cdiv(total, block),)](
+            weights, q_scale, output, scale, total, block, num_warps=1
+        )
+        return output
+
+    block, warps = (512, 2) if dense else (256, 4)
     indexer_weight_scale_kernel[(triton.cdiv(total, block),)](
         weights,
         q_scale,
@@ -88,8 +110,8 @@ def fused_indexer_weight_scale(
         weights.stride(1),
         q_scale.stride(0),
         q_scale.stride(1),
-        weights.is_contiguous() and q_scale.is_contiguous(),
+        dense,
         block,
-        num_warps=4,
+        num_warps=warps,
     )
     return output
