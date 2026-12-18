@@ -18,6 +18,10 @@ import triton.language as tl
 
 from flaggems_vllm.utils import libentry
 
+# Decode fixes the tile and argument types except for the weight dtype.
+# At most three kernels per device, independent of shape, alignment and stream.
+DECODE_KERNELS: dict[tuple[int, torch.dtype], triton.compiler.CompiledKernel] = {}
+
 
 @libentry()
 @triton.jit(
@@ -85,7 +89,9 @@ def fused_indexer_weight_scale(
         raise NotImplementedError("indexer weight scaling requires a Hygon GPU")
     if q_scale.device != weights.device:
         raise ValueError("weights and q_scale must be on the same device")
-    output = torch.empty((tokens, heads), dtype=torch.float32, device=weights.device)
+    output = torch.empty_like(
+        weights, dtype=torch.float32, memory_format=torch.contiguous_format
+    )
     total = tokens * heads
     if total == 0:
         return output
@@ -93,9 +99,19 @@ def fused_indexer_weight_scale(
     if dense and total <= 8192:
         # One wave per tile keeps decode parallel without specializing on token count.
         block = 128
-        decode_weight_scale[(triton.cdiv(total, block),)](
-            weights, q_scale, output, scale, total, block, num_warps=1
-        )
+        grid = (triton.cdiv(total, block), 1, 1)
+        device = weights.get_device()
+        key = (device, weights.dtype)
+        kernel = DECODE_KERNELS.get(key)
+        scale = float(scale)
+        with torch.cuda.device(device):
+            if kernel is None:
+                kernel, _ = decode_weight_scale[grid](
+                    weights, q_scale, output, scale, total, block, num_warps=1
+                )
+                DECODE_KERNELS[key] = kernel
+            else:
+                kernel[grid](weights, q_scale, output, scale, total, block)
         return output
 
     block, warps = (512, 2) if dense else (256, 4)
