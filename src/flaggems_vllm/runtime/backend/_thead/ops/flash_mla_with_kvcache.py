@@ -284,36 +284,34 @@ def _dense_bf16_tle_kernel(
     for step in range(lo, hi):
         p0 = tl.load(bt_base + step).to(tl.int64)
         base0 = KV + p0 * kv_s0 + rows[:, None] * kv_s1
-        if step >= n_full:
-            vmask = (step * BN + rows) < seqlen
-            tle.gpu.copy(
-                base0 + d512[None, :],
-                kv_buf,
-                [BN, 512],
-                mask=vmask[:, None],
-                other=0.0,
-                is_async=True,
-            )
-            tle.gpu.async_commit_group()
-            kr_c = tl.load(base0 + 512 + d64[None, :], mask=vmask[:, None], other=0.0)
-        else:
-            tle.gpu.copy(base0 + d512[None, :], kv_buf, [BN, 512], is_async=True)
-            tle.gpu.async_commit_group()
-            kr_c = tl.load(base0 + 512 + d64[None, :])
+        # Keep one async copy path for full and partial pages. Invalid values
+        # must be zero before PV because a zero weight cannot suppress a NaN.
+        valid = step * BN + rows < seqlen
+        tle.gpu.copy(
+            base0 + d512[None, :],
+            kv_buf,
+            [BN, 512],
+            mask=valid[:, None],
+            other=0.0,
+            is_async=True,
+        )
+        tle.gpu.async_commit_group()
+        # Every physical page has BN rows. RoPE affects only the corresponding
+        # score column, which is masked below for the last partial page.
+        kr_c = tl.load(base0 + 512 + d64[None, :])
         tle.gpu.async_wait_group(0)
         k_s = tl.load(tle.gpu.local_ptr(kv_buf))
         q_l = tl.load(q_ptr)
         s = tl.dot(q_l, tl.trans(k_s))
         s = tl.dot(qr_reg, tl.trans(kr_c), s) * scale_log2
         if step >= n_full:
-            vmask = (step * BN + rows) < seqlen
-            s = tl.where(vmask[None, :], s, -float("inf"))
+            s = tl.where(valid[None, :], s, -float("inf"))
         m_new = tl.maximum(m_i, tl.max(s, axis=1))
         m_safe = tl.where(m_new == -float("inf"), 0.0, m_new)
         p = tl.exp2(s - m_safe[:, None])
         alpha = tl.exp2(m_i - m_safe)
         l_i = l_i * alpha + tl.sum(p, axis=1)
-        acc = acc * alpha[:, None] + tl.dot(p.to(tl.bfloat16), k_s)
+        acc = tl.dot(p.to(tl.bfloat16), k_s, acc * alpha[:, None])
         m_i = m_new
 
     nonempty = l_i > 0.0
@@ -384,7 +382,6 @@ def _can_use_dense_bf16_thead(
 def _launch_dense_bf16_thead(q, k_cache, block_table, cache_seqlens, out, lse, scale):
     batch, _, h_q, _ = q.shape
     bh = 128 if h_q % 128 == 0 else 64
-    nw = 16 if bh == 128 else 8
     conc_slots = PARTS if bh == 128 else 2 * PARTS
     head_groups = h_q // bh
     rem = batch % conc_slots
@@ -441,7 +438,7 @@ def _launch_dense_bf16_thead(q, k_cache, block_table, cache_seqlens, out, lse, s
             64,
             16,
             True,
-            num_warps=nw,
+            num_warps=8,
             num_stages=1,
         )
         combine[(rem, h_q // COMBINE_HEADS)](
@@ -458,35 +455,49 @@ def _launch_dense_bf16_thead(q, k_cache, block_table, cache_seqlens, out, lse, s
         )
         return
 
-    _dense_bf16_tle_kernel[(head_groups, batch)](
-        q,
-        k_cache,
-        block_table,
-        cache_seqlens,
-        cache_seqlens,
-        cache_seqlens,
-        lse,
-        lse,
-        out,
-        lse,
-        q.stride(0),
-        q.stride(2),
-        k_cache.stride(0),
-        k_cache.stride(1),
-        block_table.stride(0),
-        out.stride(0),
-        out.stride(2),
-        lse.stride(0),
-        lse.stride(1),
-        float(scale * LOG2E),
-        h_q,
-        bh,
-        64,
-        16,
-        False,
-        num_warps=nw,
-        num_stages=1,
-    )
+    def _launch_rows(start, rows, block_heads):
+        lengths = cache_seqlens[start:] if start else cache_seqlens
+        row_lse = lse[start:] if start else lse
+        _dense_bf16_tle_kernel[(h_q // block_heads, rows)](
+            q[start:] if start else q,
+            k_cache,
+            block_table[start:] if start else block_table,
+            lengths,
+            lengths,
+            lengths,
+            row_lse,
+            row_lse,
+            out[start:] if start else out,
+            row_lse,
+            q.stride(0),
+            q.stride(2),
+            k_cache.stride(0),
+            k_cache.stride(1),
+            block_table.stride(0),
+            out.stride(0),
+            out.stride(2),
+            lse.stride(0),
+            lse.stride(1),
+            float(scale * LOG2E),
+            h_q,
+            block_heads,
+            64,
+            16,
+            False,
+            num_warps=block_heads // 8,
+            num_stages=1,
+        )
+
+    # A half-empty last wave can process two independent head blocks per
+    # request without splitting the KV sequence or merging partial outputs.
+    # Keep a lone trailing row in the main grid so it can start as soon as
+    # the first CTA finishes, without waiting for a second launch.
+    if h_q == 128 and 0 < rem <= PARTS // 2 and (batch == rem or rem > 1):
+        if batch > rem:
+            _launch_rows(0, batch - rem, bh)
+        _launch_rows(batch - rem, rem, 64)
+    else:
+        _launch_rows(0, batch, bh)
 
 
 def flash_mla_with_kvcache(

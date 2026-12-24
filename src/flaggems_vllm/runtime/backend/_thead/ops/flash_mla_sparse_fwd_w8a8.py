@@ -707,11 +707,13 @@ def _run_sparse_tle_fast(
     kr_arg = k_cache_rope if has_rope else q_nope
     qr_arg = q_rope if has_rope else q_nope
 
-    # For medium-small SQ (9..20) and L2-resident topk (<=1024), splitting along
-    # the 64 heads (BH=32, 2 CTAs/row) avoids the Split-K merge kernel completely.
-    if (not has_rope) and 8 < batch <= 20 and topk <= 1024:
+    # With at most two KV tiles, split heads four ways while the grid fits
+    # in one wave. Each CTA owns complete heads, so no Split-K merge is needed.
+    short_rows = batch <= 10 and topk <= 128
+    if not has_rope and (short_rows or (8 < batch <= 20 and topk <= 1024)):
+        heads_per_block = 16 if short_rows else 32
         err_buf, part_o, part_m, part_d = _get_sparse_scratch(q_nope.device, batch, 1)
-        _sparse_tle_single512[(batch, 2)](
+        _sparse_tle_single512[(batch, 64 // heads_per_block)](
             q_nope,
             qr_arg,
             k_cache_lora,
@@ -735,7 +737,7 @@ def _run_sparse_tle_fast(
             1,
             _SPARSE_L1_THRESH,
             0,
-            32,
+            heads_per_block,
             num_warps=8,
             num_stages=1,
         )
